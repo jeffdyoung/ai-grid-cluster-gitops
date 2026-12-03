@@ -30,6 +30,11 @@ Environment overrides:
                          Address curl connects to. Defaults to the Gateway
                          status address, then GATEWAY_HOST. May include a port.
   GATEWAY_PROTOCOL      Gateway protocol. Defaults to http.
+  GATEWAY_INSECURE      Set to 1 to skip TLS verification for Gateway calls.
+                         Needed for an https run against a Gateway listener
+                         presenting the service-serving certificate, whose
+                         subject does not match the public hostname.
+                         Defaults to 0.
   KEYCLOAK_NAMESPACE    Namespace containing the Keycloak secret. Defaults to maas-db.
   KEYCLOAK_SECRET_NAME  Secret containing Keycloak runtime values. Defaults to keycloak-secrets.
   KEYCLOAK_CONFIG_MAP_NAME
@@ -169,11 +174,13 @@ inference_max_tokens="${INFERENCE_MAX_TOKENS:-32}"
 rate_limit_max_prompt_tokens="${RATE_LIMIT_MAX_PROMPT_TOKENS:-2048}"
 rate_limit_delay_seconds="${RATE_LIMIT_DELAY_SECONDS:-1}"
 rate_limit_probe_attempts="${RATE_LIMIT_PROBE_ATTEMPTS:-3}"
+gateway_insecure="${GATEWAY_INSECURE:-0}"
 
 case "$gateway_protocol" in
   http|https) ;;
   *) fail "GATEWAY_PROTOCOL must be http or https" ;;
 esac
+[[ "$gateway_insecure" == 0 || "$gateway_insecure" == 1 ]] || fail "GATEWAY_INSECURE must be 0 or 1"
 [[ "$inference_max_tokens" =~ ^[1-9][0-9]*$ ]] || fail "INFERENCE_MAX_TOKENS must be a positive integer"
 [[ "$rate_limit_max_prompt_tokens" =~ ^[1-9][0-9]*$ ]] || fail "RATE_LIMIT_MAX_PROMPT_TOKENS must be a positive integer"
 [[ "$rate_limit_delay_seconds" =~ ^[0-9]+$ ]] || fail "RATE_LIMIT_DELAY_SECONDS must be a non-negative integer"
@@ -272,8 +279,18 @@ fi
 
 base_url="${gateway_protocol}://${gateway_host}"
 
+# GATEWAY_INSECURE=1 skips TLS verification for Gateway calls only. The MaaS
+# Gateway listener presents the service-serving certificate for
+# maas-default-gateway-maas-gateway-class.openshift-ingress.svc, which does not
+# match the public listener hostname, so an https run fails verification with
+# "no alternative certificate subject name matches target hostname". A CA bundle
+# does not help: the name, not the issuer, is what fails. Verification stays on
+# by default, and an insecure run announces itself in the runtime configuration.
 gateway_curl() {
-  curl --connect-to "${gateway_host}:${gateway_port}:${gateway_connect_address}" "$@"
+  local tls_opts=()
+  [[ "$gateway_insecure" == 1 ]] && tls_opts+=(--insecure)
+  curl --connect-to "${gateway_host}:${gateway_port}:${gateway_connect_address}" \
+    ${tls_opts[@]+"${tls_opts[@]}"} "$@"
 }
 
 cookie_jar="$tmpdir/cookies.txt"
@@ -287,6 +304,11 @@ printf '  Gateway host: %s\n' "$gateway_host"
 printf '  Gateway connect address: %s\n' "$gateway_connect_address"
 printf '  Gateway context: %s\n' "${gateway_kube_context:-current}"
 printf '  Gateway: %s\n' "$base_url"
+if [[ "$gateway_insecure" == 1 ]]; then
+  printf '  Gateway TLS verification: DISABLED (GATEWAY_INSECURE=1)\n'
+else
+  printf '  Gateway TLS verification: enabled\n'
+fi
 printf '  OIDC client: %s\n' "$client_id"
 printf '  Redirect URI: %s\n' "$redirect_uri"
 
