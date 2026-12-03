@@ -4,8 +4,19 @@
 # override only what differs in this environment. Entries left commented match
 # the chart's defaults.
 #
-#lokiStack:
-#  size: 1x.demo
+# Sized up from the chart's 1x.demo default for usage-log validation on this
+# fleet. 1x.demo runs a single ingester at replication factor 1 and sets no
+# resource requests at all, and the LokiStack then reports
+# InsufficientIngesterReplicas: "log ingestion stops when ingester pods get
+# restarted". That silently loses records under load, which makes it unusable
+# for measuring the usage-log pipeline. 1x.pico is the smallest size with
+# replication factor 2 and targets ~50 GB/day, against this fleet's measured
+# ~16 GB/day (157 records/s at 1179 B/record).
+#
+# The chart default stays 1x.demo deliberately: sizing the log store is the
+# cluster owner's decision, so each environment overrides it here.
+lokiStack:
+  size: 1x.pico
 #  retentionDays: 30
 #  storageClassName: gp3-csi
 #  # S3 endpoint used by the object-storage secret provisioned from the OBC credentials.
