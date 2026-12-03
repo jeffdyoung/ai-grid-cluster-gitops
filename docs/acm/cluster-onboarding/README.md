@@ -296,8 +296,11 @@ After reviewing the summary, rerun the command with `--yes`. The script:
    `ManagedCluster` access errors stop the import; they never trigger a fallback.
 3. Reuses an existing `ManagedCluster`. A joined cluster is not bootstrapped
    again; an unfinished ACM import can be retried.
-4. On ACM/MCE, creates the initial Namespace and accepted `ManagedCluster` when
-   absent, then waits for the import controller's `${CLUSTER_NAME}-import` Secret.
+4. On ACM/MCE, creates the accepted `ManagedCluster` when absent, then waits
+   for the import controller's `${CLUSTER_NAME}-import` Secret. It does not
+   create the cluster Namespace: ACM's import controller creates and labels
+   `${CLUSTER_NAME}` itself, and deletes a cluster-labelled namespace that has
+   no `ManagedCluster` yet.
    It applies the generated `crds.yaml`, waits for the CRDs to be established,
    and applies `import.yaml` to the selected spoke. Existing unjoined imports
    are accepted if necessary and resume by reapplying that same generated bundle.
