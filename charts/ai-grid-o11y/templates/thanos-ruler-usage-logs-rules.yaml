@@ -135,8 +135,17 @@ data:
       # arrives, and then the first traffic is what is lost.
       - name: ai-grid-usage-logs-credential
         rules:
-          # The quiet failure, made loud. fromSecret never validates a JWT, so this state leaves
-          # every Policy Compliant while the site 401s against the hub store.
+          # The quiet failure, made loud -- and quieter than the name suggests. fromSecret never
+          # validates a JWT, so an expired credential leaves every Policy Compliant. Measured
+          # 2026-12-04 on a live fleet, and NOT what this comment used to claim: the hub's ingest
+          # gateway does not answer an expired token with a 401. It answers 302 to
+          # /openshift/infrastructure/login. Go's http.Client follows redirects by default, so the
+          # exporter arrives at the OAuth authorize endpoint, receives 200 and an HTML login page,
+          # and counts the batch as DELIVERED. 1049 of 7219 records were destroyed while
+          # otelcol_exporter_send_failed_log_records never moved off 166 and no collector logged an
+          # error. AIGridUsageRecordsDropped and AIGridUsageRecordsNotReachingHub are therefore both
+          # blind to this -- sent keeps climbing -- which is why these credential alerts are the
+          # only detector the system has for it.
           - alert: AIGridUsageLogCredentialExpired
             expr: |
               min by (cluster) (ai_grid_usage_logs_credential_expiry_timestamp_seconds{ai_grid_collection_path="usage-logs-credential"}) - time() <= 0
@@ -146,11 +155,16 @@ data:
             annotations:
               summary: A site's usage-log write credential has expired
               description: >-
-                The token this site authenticates to the hub store with is past its expiry. Every
-                usage record it forwards is being rejected with a 401, which the exporter treats as
-                permanent, so the records are destroyed rather than retried. The ACM Policy that
-                delivers the credential reports Compliant regardless -- ACM resolves the stale
-                Secret value without validating it. Fix on the hub: check the
+                The token this site authenticates to the hub store with is past its expiry and
+                its usage records are being destroyed. The hub's gateway redirects an
+                unauthenticated write to the OpenShift OAuth login; the exporter follows the
+                redirect, reads the resulting 200 and login page as a successful delivery, and
+                drops the batch. Nothing else reports it: send_failed stays flat, sent keeps
+                rising, no error is logged, and the ACM Policy that delivers the credential reports
+                Compliant throughout, because ACM resolves the stale Secret value without
+                validating it. Loss starts a few minutes after expiry rather than at it, once both
+                gateway replicas' cached authentication decisions have gone cold, so a site can
+                look healthy for minutes after this fires. Fix on the hub: check the
                 rotate-usage-logs-tokens CronJob in redhat-ods-monitoring, then confirm
                 ai-grid-policies/usage-logs-hub-credential carries a fresh token.
 
