@@ -196,8 +196,15 @@ class ImportTests(unittest.TestCase):
         self.assertEqual([c['input'] for c in self.spoke_applies(calls)], [CRDS, MANIFEST])
         self.assertFalse(any(c['tool'] == 'clusteradm' or 'token' in c['args'] for c in calls))
         hub_apply = next(c['input'] for c in calls if 'kind: ManagedCluster\n' in c['input'])
-        self.assertIn('cluster.open-cluster-management.io/managedCluster: test-cluster', hub_apply)
         self.assertIn('hubAcceptsClient: true', hub_apply)
+        # ACM's import controller owns the cluster namespace. It deletes a
+        # namespace labelled cluster.open-cluster-management.io/managedCluster
+        # that has no ManagedCluster yet, so creating one here loses a race we
+        # cannot win: the import Secret never arrives, or the admission webhook
+        # refuses the ManagedCluster over a terminating namespace.
+        self.assertNotIn('kind: Namespace', hub_apply)
+        self.assertNotIn('cluster.open-cluster-management.io/managedCluster', hub_apply)
+        self.assertFalse(any('kind: Namespace' in c['input'] for c in calls))
         for c in calls:
             self.assertNotIn('SYNTHETIC-IMPORT-CREDENTIAL', ' '.join(c['args']))
         self.assertTrue(any('kind: ManagedClusterAddOn\n' in c['input'] for c in calls))

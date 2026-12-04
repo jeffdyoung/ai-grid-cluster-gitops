@@ -214,16 +214,20 @@ wait_for_gitops_cluster_secret() {
 import_with_acm() {
   local attempt import_ready=false
   if [ "$managed_cluster_exists" = false ]; then
+    # Create only the ManagedCluster. ACM owns the cluster namespace: its import
+    # controller creates $cluster_name, labels it and generates the import
+    # Secret, all within seconds. Do not pre-create that namespace. A namespace
+    # labelled cluster.open-cluster-management.io/managedCluster with no
+    # ManagedCluster yet reads to the controller as an orphan, which it deletes
+    # at once (ClusterNamespaceDeletion) and never recreates. Whichever write
+    # wins the race, the import then fails: either the ManagedCluster lands and
+    # its namespace is reaped, so ${cluster_name}-import never appears, or the
+    # reaper wins and the admission webhook refuses the ManagedCluster because
+    # its namespace is terminating.
+    #
     # These identities and initial trust are runtime inputs. All subsequent
     # Applications and policies remain owned by Git/ACM.
     kubectl --context "$hub_context" apply -f - <<EOF
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: $cluster_name
-  labels:
-    cluster.open-cluster-management.io/managedCluster: $cluster_name
----
 apiVersion: cluster.open-cluster-management.io/v1
 kind: ManagedCluster
 metadata:
