@@ -104,6 +104,39 @@ the renew threshold, which is what a low
 every run re-mint and redeliver to every site, and a cap below the schedule
 interval would let the credential lapse between runs.
 
+`tests/token-rotation-test.sh` runs `rotate.sh` out of the ConfigMap against a
+stub `oc`, covering all four branches and the constants it shares with the two
+hooks. No cluster needed.
+
+**Verified on a live fleet, 2026-12-04.** Forcing the near-expiry branch needs
+no deletion: run the CronJob's own `jobTemplate` as a one-off Job with
+`RENEW_BEFORE` raised above the deployed token's remaining life.
+
+```sh
+# the real near-expiry branch, same script, SA, image and mounts as the clock
+oc get cronjob rotate-usage-logs-tokens -n redhat-ods-monitoring -o json \
+  | jq '{apiVersion:"batch/v1",kind:"Job",
+         metadata:{name:"rotate-now",namespace:"redhat-ods-monitoring"},
+         spec:(.spec.jobTemplate.spec
+               + {template:(.spec.jobTemplate.spec.template
+                   | .spec.containers[0].env=[{name:"RENEW_BEFORE",value:"<above the remaining life>"},
+                                              {name:"TOKEN_DURATION",value:"<longer than that>"}])})}' \
+  | oc create -f -
+```
+
+Both credentials re-minted, ACM redelivered to both sites within **27 s**, and
+each site's collector adopted the new token **without a restart** — the
+`bearertokenauth` extension watches the file and logs `refresh token` when the
+kubelet swaps the projected volume. The Policy stayed `Compliant` throughout,
+and an inference two minutes later produced a record in the hub store, readable
+with the rotated reader token.
+
+Two traps when checking propagation by hand. The projected `token` symlink
+keeps its mount-time mtime forever, so compare the `..data` symlink's target
+instead; and the two collector pods sit on different nodes, whose kubelets
+swapped 33 seconds apart — one pod still holding the old token is normal skew,
+not a stuck rotation.
+
 **This is not yet a staleness alarm, and the expiry failure mode is the quiet
 one.** `fromSecret` never validates a JWT, so an expired token leaves ACM
 resolving the stale value, every Policy Compliant, and each site's collector
@@ -111,10 +144,16 @@ getting 401s while the hub store silently stops growing. A CronJob that is
 suspended, deleted or never scheduled emits no failures and nothing here would
 notice. Until an alarm exists, `oc get jobs -n redhat-ods-monitoring` and the
 CronJob's `status.lastSuccessfulTime` are the only record that rotation ran —
-which is why `successfulJobsHistoryLimit` is 3 rather than 0. Where that alarm
-belongs is an open decision: the hub runs no user-workload monitoring, so
-`kube_cronjob_status_last_successful_time` is a platform metric that a
-PrometheusRule on this cluster cannot query.
+which is why `successfulJobsHistoryLimit` is 3 rather than 0.
+
+That alarm cannot be built on this CronJob's liveness. Measured 2026-12-04:
+`kube_cronjob_*` carries **zero series fleet-wide** in ACM's Thanos, and the hub
+contributes exactly one series of its own against twenty per site, so any
+hub-side signal needs `observability-metrics-allowlist` extended first. Alert on
+the delivered credential's remaining lifetime instead, from the site that holds
+it — `rotate.sh`'s `jwt_remaining` is the decoder, and the rule belongs in the
+`thanos-ruler-custom-rules` ConfigMap the existing usage-log alerts use. A
+`PrometheusRule` is inert on this fleet.
 
 ## Verify
 
