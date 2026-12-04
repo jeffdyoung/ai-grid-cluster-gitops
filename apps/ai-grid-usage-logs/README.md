@@ -33,6 +33,7 @@ What this app adds is what that one lacks:
 | `manifests/30-rbac-provision-usage-logs-tokens.yaml` | The identity both token-provisioning Jobs run as: minting tokens for the two `apps/ai-grid-o11y` ServiceAccounts, reading the store Route, and writing the credentials in `ai-grid-policies`. |
 | `manifests/31-job-provision-usage-logs-writer-token.yaml` | Mints the writer token. |
 | `manifests/32-job-provision-usage-logs-reader-token.yaml` | Mints the reader token and records the query endpoint. |
+| `manifests/33-cronjob-rotate-usage-logs-tokens.yaml` | The clock. A daily CronJob that rotates both credentials when they near expiry, because the Sync hooks above run only when Argo CD syncs. |
 
 The ingest endpoint is an ACM hub template rather than a literal, because it is
 the hub's own Route host and differs per fleet. `helm lookup` cannot supply it:
@@ -62,7 +63,7 @@ endpoint still matches the store Route. Repeated syncs do not rotate a healthy
 credential — while expiry, deletion of the Secret, or a Route host change
 triggers a re-mint on the next sync. The Policy re-resolves the Secret and
 each site picks up the new values, so rotation is the same operation as
-creation. The lifetime is one year; the cluster's
+creation. The lifetime is 720h (30 days); the cluster's
 `--service-account-max-token-expiration` may cap what is actually issued.
 
 The reader Job also records the query endpoint, derived from the store Route's
@@ -84,6 +85,37 @@ Policy render picks it up — and why the templating ServiceAccount holds a thir
 Role, in that namespace. Both sources empty fails template resolution and the
 Policy reports NonCompliant rather than shipping a silently-absent key.
 
+## Rotation on a clock
+
+The Sync hooks only run when Argo CD syncs this Application, and auto-sync
+syncs on drift rather than on a schedule — so a quiet repo means no rotation.
+`manifests/33-cronjob-rotate-usage-logs-tokens.yaml` supplies the clock: a
+daily CronJob that runs the same mint-or-skip logic for both credentials from
+a shared script in a ConfigMap, as the same ServiceAccount, needing no further
+RBAC. It re-mints once fewer than 21 days of the 30-day lifetime remain, so
+rotation happens about every nine days and a failing run has three weeks of
+daily retries behind it. A weekly schedule would tolerate only two consecutive
+failures, because a 7-day run grid lands at 30, 23, 16, 9 and 2 days
+remaining. A run with nothing to do exits in seconds.
+
+It also refuses to install a token whose *issued* lifetime is already inside
+the renew threshold, which is what a low
+`--service-account-max-token-expiration` produces: left unchecked that makes
+every run re-mint and redeliver to every site, and a cap below the schedule
+interval would let the credential lapse between runs.
+
+**This is not yet a staleness alarm, and the expiry failure mode is the quiet
+one.** `fromSecret` never validates a JWT, so an expired token leaves ACM
+resolving the stale value, every Policy Compliant, and each site's collector
+getting 401s while the hub store silently stops growing. A CronJob that is
+suspended, deleted or never scheduled emits no failures and nothing here would
+notice. Until an alarm exists, `oc get jobs -n redhat-ods-monitoring` and the
+CronJob's `status.lastSuccessfulTime` are the only record that rotation ran —
+which is why `successfulJobsHistoryLimit` is 3 rather than 0. Where that alarm
+belongs is an open decision: the hub runs no user-workload monitoring, so
+`kube_cronjob_status_last_successful_time` is a platform metric that a
+PrometheusRule on this cluster cannot query.
+
 ## Verify
 
 Metadata-only, so the credential is not displayed:
@@ -101,6 +133,17 @@ kubectl get secret usage-logs-hub-credential -n ai-grid-policies \
 # the Policy is delivering it
 kubectl get policy ai-grid-maas-remote-usage-logs -n ai-grid-policies \
   -o jsonpath='{.status.compliant}{"\n"}'
+
+# rotation is actually running. Until a staleness alarm exists this is the only
+# evidence: a lastSuccessfulTime older than a day or two means the clock stopped,
+# and the Policy above stays Compliant either way.
+kubectl get cronjob rotate-usage-logs-tokens -n redhat-ods-monitoring \
+  -o jsonpath='suspend={.spec.suspend} lastSchedule={.status.lastScheduleTime} lastSuccess={.status.lastSuccessfulTime}{"\n"}'
+
+# what the runs decided. A healthy credential logs "nothing to do"; a rotation
+# logs "Rotated"; a capped token logs "refusing to install".
+kubectl get jobs -n redhat-ods-monitoring | grep rotate-usage-logs-tokens
+kubectl logs -n redhat-ods-monitoring job/<newest job from the line above>
 
 # a site received it, and knows where to write
 kubectl --context <site> get secret hub-usage-logs-auth -n redhat-ods-monitoring \

@@ -40,7 +40,7 @@ spec:
               SA_NAME=usage-logs-writer
               SECRET_NAMESPACE=ai-grid-policies
               SECRET_NAME=usage-logs-hub-credential
-              TOKEN_DURATION=8760h
+              TOKEN_DURATION=720h
 
               current="$(oc get secret ${SECRET_NAME} -n ${SECRET_NAMESPACE} \
                 -o jsonpath='{.data.token}' 2>/dev/null | base64 -d || true)"

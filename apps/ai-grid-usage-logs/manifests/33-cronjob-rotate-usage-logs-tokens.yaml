@@ -1,0 +1,205 @@
+# Rotate the hub usage-log tokens on a clock.
+#
+# The Sync hooks in 31- and 32- mint on day 0 and re-mint whenever they run, but
+# they only run when Argo CD syncs this Application -- and auto-sync syncs on
+# drift, not on a schedule. A quiet repo therefore means no rotation. Both
+# tokens were minted for 8760h with nothing watching them, so the credential
+# could lapse between syncs, and per the expiry failure mode that is the quiet
+# one: `fromSecret` never validates a JWT, so ACM keeps resolving the stale
+# value, every Policy stays Compliant, and each site's collector just starts
+# getting 401s while the hub store silently stops growing.
+#
+# This CronJob is the missing clock. It runs the same mint-or-skip logic as the
+# hooks, so a run is a no-op unless a token is actually approaching expiry.
+#
+# Why daily rather than weekly, with a 21-day renew threshold on a 720h (30-day)
+# token: a run re-mints once fewer than 21 days remain, so rotation happens
+# about every 9 days and a failing run has 21 days of daily retries behind it.
+# A weekly schedule on the same token tolerates only two consecutive failures,
+# because the 7-day run grid lands at 30, 23, 16, 9 and 2 days remaining. A run
+# that has nothing to do exits in seconds, so the extra runs cost nothing.
+#
+# This does NOT remove the need for a staleness alarm. A CronJob that is
+# suspended, deleted, or never scheduled emits no failures, and nothing here
+# would notice. Deciding where that alarm lives is still open: the hub runs no
+# user-workload monitoring, so `kube_cronjob_status_last_successful_time` is a
+# platform metric a user PrometheusRule on this cluster cannot query.
+#
+# Wave 6: after the consuming Policy in wave 5. Day 0 is the hooks' job, so
+# nothing waits on this.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: usage-logs-token-rotation
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"
+data:
+  rotate.sh: |
+    #!/bin/bash
+    # Mint-or-skip for one usage-log credential. MODE selects which.
+    #
+    # Deliberately mirrors the logic of the 31-/32- Sync hooks rather than
+    # replacing it: those two run on the install path and are verified there.
+    # tests/token-rotation-test.sh asserts the constants here and in those two
+    # manifests do not drift apart.
+    set -Eeuo pipefail
+
+    MODE="${MODE:?MODE must be writer or reader}"
+    SA_NAMESPACE=redhat-ods-monitoring
+    SECRET_NAMESPACE=ai-grid-policies
+    ROUTE_NAMESPACE=redhat-ods-monitoring
+    ROUTE_NAME=usage-logs
+    TOKEN_DURATION="${TOKEN_DURATION:-720h}"
+    # Re-mint once fewer than this many seconds remain: 21 days.
+    RENEW_BEFORE="${RENEW_BEFORE:-1814400}"
+
+    case "$MODE" in
+      writer)
+        SA_NAME=usage-logs-writer
+        SECRET_NAME=usage-logs-hub-credential
+        ;;
+      reader)
+        SA_NAME=usage-logs-reader
+        SECRET_NAME=usage-logs-hub-read-credential
+        ;;
+      *) echo "MODE must be writer or reader, got: $MODE" >&2; exit 1 ;;
+    esac
+
+    # Seconds of life left in a JWT, or empty if it cannot be read. The payload
+    # is base64url, which needs the alphabet swapped and the padding restored
+    # before base64 -d will take it.
+    jwt_remaining() {
+      local jwt="$1" payload exp
+      payload="$(printf '%s' "$jwt" | cut -d. -f2 | tr '_-' '/+')"
+      case $((${#payload} % 4)) in
+        2) payload="${payload}==" ;;
+        3) payload="${payload}=" ;;
+      esac
+      exp="$(printf '%s' "$payload" | base64 -d 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/.*"exp":\([0-9][0-9]*\).*/\1/p')"
+      [ -n "$exp" ] || return 0
+      printf '%s' "$(( exp - $(date +%s) ))"
+    }
+
+    endpoint=""
+    if [ "$MODE" = reader ]; then
+      # Unlike the install-path hook this does not wait for the Route: by the
+      # time a scheduled run happens the store has long existed, and a missing
+      # Route here means something is wrong that retrying for ten minutes would
+      # only hide.
+      route_host="$(oc get route "${ROUTE_NAME}" -n "${ROUTE_NAMESPACE}" \
+        -o jsonpath='{.status.ingress[0].host}' 2>/dev/null || true)"
+      [ -n "$route_host" ] || { echo "route ${ROUTE_NAMESPACE}/${ROUTE_NAME} has no ingress host; refusing to rewrite the read credential without it" >&2; exit 1; }
+      endpoint="https://${route_host}/api/logs/v1/infrastructure"
+      # The same guards the install-path hook keeps: a /otlp suffix is the
+      # ingest route and answers every query with 404, and anything other than
+      # the tenant root breaks the consumer that appends the Loki API paths.
+      case "$endpoint" in
+        https://*/api/logs/v1/infrastructure) ;;
+        *) echo "endpoint must be the tenant root https://<host>/api/logs/v1/infrastructure (got: $endpoint)" >&2; exit 1 ;;
+      esac
+    fi
+
+    current="$(oc get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+      -o jsonpath='{.data.token}' 2>/dev/null | base64 -d || true)"
+    if [ -n "$current" ]; then
+      remaining="$(jwt_remaining "$current")"
+      endpoint_ok=yes
+      if [ "$MODE" = reader ]; then
+        current_endpoint="$(oc get secret "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+          -o jsonpath='{.data.endpoint}' 2>/dev/null | base64 -d || true)"
+        [ "$current_endpoint" = "$endpoint" ] || endpoint_ok=no
+      fi
+      if [ -n "$remaining" ] && [ "$remaining" -gt "$RENEW_BEFORE" ] && [ "$endpoint_ok" = yes ]; then
+        echo "${SECRET_NAMESPACE}/${SECRET_NAME}: ${remaining}s left, more than the ${RENEW_BEFORE}s renew threshold; nothing to do."
+        exit 0
+      fi
+    fi
+
+    token="$(oc create token "${SA_NAME}" -n "${SA_NAMESPACE}" --duration="${TOKEN_DURATION}")"
+    [ -n "$token" ] || { echo "failed to create a token for ${SA_NAMESPACE}/${SA_NAME}" >&2; exit 1; }
+    case "$token" in
+      *.*.*) ;;
+      *) echo "token for ${SA_NAMESPACE}/${SA_NAME} is not a JWT; refusing to write it" >&2; exit 1 ;;
+    esac
+
+    # --service-account-max-token-expiration can cap the issued lifetime below
+    # what was asked without `oc create token` failing -- it only prints what it
+    # actually issued. Left unchecked, a cap under the renew threshold makes
+    # every run re-mint and redeliver to every site forever, and a cap under the
+    # schedule interval lets the credential lapse between runs. Fail loudly
+    # instead: this is a cluster setting, not something to paper over.
+    issued="$(jwt_remaining "$token")"
+    if [ -n "$issued" ] && [ "$issued" -le "$RENEW_BEFORE" ]; then
+      echo "refusing to install a token that is already inside the renew threshold: asked for ${TOKEN_DURATION}, got ${issued}s, threshold ${RENEW_BEFORE}s." >&2
+      echo "the API server's --service-account-max-token-expiration is capping it. Lower RENEW_BEFORE or raise the cap." >&2
+      exit 1
+    fi
+
+    if [ "$MODE" = reader ]; then
+      oc create secret generic "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+        --from-literal=token="$token" \
+        --from-literal=endpoint="$endpoint" \
+        --dry-run=client -o yaml | oc apply -f -
+    else
+      oc create secret generic "${SECRET_NAME}" -n "${SECRET_NAMESPACE}" \
+        --from-literal=token="$token" \
+        --dry-run=client -o yaml | oc apply -f -
+    fi
+
+    echo "Rotated ${SECRET_NAMESPACE}/${SECRET_NAME} from ${SA_NAMESPACE}/${SA_NAME} (${issued:-unknown}s of life)."
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rotate-usage-logs-tokens
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"
+spec:
+  # Daily, at an odd minute so it does not land with every other scheduled job
+  # on the hub. No timeZone field: it needs Kubernetes 1.27 and buys nothing
+  # here, since the kube-controller-manager this schedule is evaluated against
+  # runs UTC. The exact time does not matter -- a run is almost always a no-op.
+  schedule: "17 3 * * *"
+  # Forbid: two runs minting the same credential would redeliver it to every
+  # site twice for no gain.
+  concurrencyPolicy: Forbid
+  # A run missed by more than an hour is skipped rather than queued. The next
+  # run is a day away and the renew threshold is three weeks wide, so catching
+  # up buys nothing.
+  startingDeadlineSeconds: 3600
+  # Keep enough history that `oc get jobs` shows when rotation last succeeded.
+  # This is the only record of that until a staleness alarm exists.
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: usage-logs-token-provisioner
+          restartPolicy: Never
+          containers:
+            - name: rotate
+              image: registry.redhat.io/openshift4/ose-cli:latest
+              command: ["/bin/bash", "-c"]
+              # Both credentials in one run, writer first. The reader is not
+              # optional: ACM resolves the spoke Policy's hub templates as one
+              # unit, so either Secret going missing fails the whole Policy,
+              # including the writer half that was working.
+              args:
+                - |
+                  set -Eeuo pipefail
+                  MODE=writer /scripts/rotate.sh
+                  MODE=reader /scripts/rotate.sh
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+          volumes:
+            - name: scripts
+              configMap:
+                name: usage-logs-token-rotation
+                defaultMode: 0555
