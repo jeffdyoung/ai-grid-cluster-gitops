@@ -9,9 +9,14 @@
 #
 # Granted narrowly on purpose, mirroring
 # charts/ai-grid-o11y/templates/rbac-provision-loki-key.yaml: `resourceNames`
-# pins the single object each rule needs, except `create`/`update` on Secrets,
-# where resourceNames cannot restrict creation (the name is in the request
-# body) -- so that rule is scoped to the namespace instead.
+# pins the single object each rule needs. The one exception is `create` on
+# Secrets, where resourceNames cannot restrict anything -- the name is in the
+# request body, not the request path -- so that verb alone is namespace-scoped.
+# `update` and `patch` ARE pinned: RBAC matches resourceNames for any verb that
+# names an existing object, and leaving them unpinned let this identity
+# overwrite every Secret in ai-grid-policies, including other policies'
+# credentials. Measured by SubjectAccessReview 2026-12-04, before the split
+# below: patch on an unrelated Secret in that namespace came back ALLOWED.
 #
 # Wave 3: before the token-provisioning Sync hooks and templating RBAC
 # in wave 4. The consuming Policy follows in wave 5.
@@ -80,10 +85,14 @@ rules:
     resourceNames:
       - usage-logs-hub-credential
       - usage-logs-hub-read-credential
-    verbs: ["get"]
+    verbs: ["get", "update", "patch"]
+  # `oc apply` reaches for create only when the Secret is absent, which is the
+  # first sync and a re-mint after deletion. It cannot be name-scoped, so this
+  # is the one rule wider than a single object -- and it is why the two verbs
+  # that can overwrite an existing one are pinned above instead of here.
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create", "update", "patch"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

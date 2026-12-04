@@ -137,23 +137,32 @@ instead; and the two collector pods sit on different nodes, whose kubelets
 swapped 33 seconds apart — one pod still holding the old token is normal skew,
 not a stuck rotation.
 
-**This is not yet a staleness alarm, and the expiry failure mode is the quiet
+**The clock is not itself the alarm, and the expiry failure mode is the quiet
 one.** `fromSecret` never validates a JWT, so an expired token leaves ACM
 resolving the stale value, every Policy Compliant, and each site's collector
 getting 401s while the hub store silently stops growing. A CronJob that is
-suspended, deleted or never scheduled emits no failures and nothing here would
-notice. Until an alarm exists, `oc get jobs -n redhat-ods-monitoring` and the
-CronJob's `status.lastSuccessfulTime` are the only record that rotation ran —
-which is why `successfulJobsHistoryLimit` is 3 rather than 0.
+suspended, deleted or never scheduled emits no failures, and nothing in this
+app would notice. `oc get jobs -n redhat-ods-monitoring` and the CronJob's
+`status.lastSuccessfulTime` are the only local record that rotation ran — which
+is why `successfulJobsHistoryLimit` is 3 rather than 0 — and they are a record,
+not a signal: nothing reads them.
 
-That alarm cannot be built on this CronJob's liveness. Measured 2026-12-04:
-`kube_cronjob_*` carries **zero series fleet-wide** in ACM's Thanos, and the hub
-contributes exactly one series of its own against twenty per site, so any
-hub-side signal needs `observability-metrics-allowlist` extended first. Alert on
-the delivered credential's remaining lifetime instead, from the site that holds
-it — `rotate.sh`'s `jwt_remaining` is the decoder, and the rule belongs in the
-`thanos-ruler-custom-rules` ConfigMap the existing usage-log alerts use. A
-`PrometheusRule` is inert on this fleet.
+That alarm is not built on this CronJob's liveness, and could not be. Measured
+2026-12-04: `kube_cronjob_*` carries **zero series fleet-wide** in ACM's Thanos,
+and the hub contributes exactly one series of its own against twenty per site,
+so any hub-side signal needs `observability-metrics-allowlist` extended first.
+It measures the **delivered credential's own expiry**, from the site that holds
+it, which covers the clock dying, ACM failing to redeliver, and the token simply
+lapsing — all with one signal:
+
+| | |
+|---|---|
+| `../rhoai-prerequisites/hub/16-usage-logs-credential-policy.yaml` | the exporter, Service and ScrapeConfig, delivered to every site |
+| `../../charts/ai-grid-o11y/templates/thanos-ruler-usage-logs-rules.yaml` | the `ai-grid-usage-logs-credential` rule group |
+| `../../tests/usage-logs-credential-alarm-test.sh` | the seams between the two, which fail silently otherwise |
+
+The rules live in the `thanos-ruler-custom-rules` ConfigMap the existing
+usage-log alerts use; a `PrometheusRule` is inert on this fleet.
 
 ## Verify
 

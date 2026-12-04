@@ -71,6 +71,24 @@ check "the clock mints no SA the provisioner Role does not allow" bash -c '
     grep -q "\"\?$sa\"\?" "'"$rbac"'" || { echo "        $sa is not in the provisioner Role" >&2; exit 1; }
   done'
 
+# ---- the minter's grants stay scoped ----------------------------------------
+# resourceNames restricts every verb that names an existing object, `create` excepted. Leaving
+# update/patch unpinned let this identity overwrite any Secret in ai-grid-policies, including other
+# policies' credentials -- measured ALLOWED by SubjectAccessReview before the rules were split.
+check "update and patch on Secrets are pinned to the two credentials" python3 -I -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d.get("kind") == "Role"]
+role = next(d for d in docs if d["metadata"]["namespace"] == "ai-grid-policies")
+wide = [r for r in role["rules"] if "secrets" in r["resources"]
+        and not r.get("resourceNames") and set(r["verbs"]) - {"create"}]
+for r in wide:
+    sys.stderr.write("        unpinned on Secrets: %s\n" % sorted(set(r["verbs"]) - {"create"}))
+sys.exit(1 if wide else 0)
+' "$rbac"
+# A credential this identity cannot delete is one a compromised Job cannot make disappear -- and
+# deletion is the one change the Policy would report loudly, so it is also the one it never needs.
+check "the minter holds no delete anywhere" bash -c '! grep -q "delete" "'"$rbac"'"'
+
 # ---- the real rotate.sh, against a stub oc ----------------------------------
 # Dedent the ConfigMap's rotate.sh block (4 spaces under "    rotate.sh: |").
 awk '/^  rotate\.sh: \|$/{f=1;next} f{ if ($0 ~ /^    / || $0 ~ /^$/) {sub(/^    /,""); print} else exit }' \

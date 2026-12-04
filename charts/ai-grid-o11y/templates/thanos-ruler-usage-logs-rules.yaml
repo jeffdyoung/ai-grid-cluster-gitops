@@ -122,3 +122,114 @@ data:
                 ai-grid-usage-logs-scrape is compliant on every site, that the ScrapeConfig it
                 delivers still carries the user-workload-metrics-collector label the spoke's
                 PrometheusAgent selects on, and that the collector's :8888 is reachable.
+
+      # The credential the whole path depends on. Separate group because these alert on a
+      # different collection path (usage-logs-credential, published by the exporter in
+      # rhoai-prerequisites/hub/16-usage-logs-credential-policy.yaml) and on a different kind of
+      # failure: the group above detects loss that has already happened, this one detects the
+      # cause before it does.
+      #
+      # These are the only usage-log alerts that are NOT gated on records flowing, which is the
+      # point. An expired credential on a quiet site produces no dropped records to alert on --
+      # the collector has nothing to send -- so every expression above stays silent until traffic
+      # arrives, and then the first traffic is what is lost.
+      - name: ai-grid-usage-logs-credential
+        rules:
+          # The quiet failure, made loud. fromSecret never validates a JWT, so this state leaves
+          # every Policy Compliant while the site 401s against the hub store.
+          - alert: AIGridUsageLogCredentialExpired
+            expr: |
+              min by (cluster) (ai_grid_usage_logs_credential_expiry_timestamp_seconds{ai_grid_collection_path="usage-logs-credential"}) - time() <= 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: A site's usage-log write credential has expired
+              description: >-
+                The token this site authenticates to the hub store with is past its expiry. Every
+                usage record it forwards is being rejected with a 401, which the exporter treats as
+                permanent, so the records are destroyed rather than retried. The ACM Policy that
+                delivers the credential reports Compliant regardless -- ACM resolves the stale
+                Secret value without validating it. Fix on the hub: check the
+                rotate-usage-logs-tokens CronJob in redhat-ods-monitoring, then confirm
+                ai-grid-policies/usage-logs-hub-credential carries a fresh token.
+
+          # Lead time. Rotation re-mints at 21 days remaining, so reaching 7 means the clock has
+          # failed every day for two weeks, or ACM has stopped redelivering what it produced.
+          - alert: AIGridUsageLogCredentialExpiringSoon
+            expr: |
+              min by (cluster) (ai_grid_usage_logs_credential_expiry_timestamp_seconds{ai_grid_collection_path="usage-logs-credential"}) - time() < 604800
+            for: 1h
+            labels:
+              severity: warning
+            annotations:
+              summary: A site's usage-log write credential expires within a week
+              description: >-
+                Rotation should have replaced this credential at 21 days remaining. It did not, so
+                either the hub's rotate-usage-logs-tokens CronJob is suspended, failing or
+                descheduled, or it minted a new token that ACM has not delivered. Two weeks of
+                daily rotation attempts have already been missed; there is about a week left
+                before the site stops being able to forward usage records.
+
+          # The token is present but not a JWT. The documented way to produce this is ACM shipping
+          # fromSecret output under stringData, which base64-encodes it a second time -- and the
+          # Policy still reports Compliant, so nothing else notices.
+          - alert: AIGridUsageLogCredentialUnreadable
+            expr: |
+              min by (cluster) (ai_grid_usage_logs_credential_readable{ai_grid_collection_path="usage-logs-credential"}) == 0
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: A site's usage-log write credential cannot be decoded
+              description: >-
+                The delivered Secret exists but its token is missing, truncated, or not a JWT. The
+                usual cause is double encoding: fromSecret already emits base64, so placing it
+                under stringData encodes it twice and the collector presents a corrupt bearer
+                token. Expiry cannot be checked while this is true, so
+                AIGridUsageLogCredentialExpired and ...ExpiringSoon are both blind.
+
+          # The lifetime actually granted, which is not always the lifetime asked for: a low
+          # --service-account-max-token-expiration caps `oc create token` without failing it. The
+          # hub's rotation script refuses to install such a token, but the two install-path hooks
+          # have no such guard, so a site can be given one on first sync. A credential born inside
+          # the renew threshold can never be rotated ahead of it: every run re-mints and
+          # redelivers to every site, and a lifetime under the daily schedule lapses between runs.
+          #
+          # The 1814400 here is the same 21 days as RENEW_BEFORE in
+          # apps/ai-grid-usage-logs/manifests/33-cronjob-rotate-usage-logs-tokens.yaml. Change one
+          # and change the other; tests/token-rotation-test.sh holds the manifests' side of it.
+          - alert: AIGridUsageLogCredentialLifetimeTooShort
+            expr: |
+              min by (cluster) (
+                ai_grid_usage_logs_credential_expiry_timestamp_seconds{ai_grid_collection_path="usage-logs-credential"}
+                - ai_grid_usage_logs_credential_issued_timestamp_seconds{ai_grid_collection_path="usage-logs-credential"}
+              ) < 1814400
+            for: 1h
+            labels:
+              severity: warning
+            annotations:
+              summary: A site's usage-log write credential was issued for less than the renew threshold
+              description: >-
+                The token was granted a shorter lifetime than was asked for, almost certainly by
+                the hub API server's --service-account-max-token-expiration. It is already inside
+                the 21-day renew threshold, so every rotation run will re-mint and redeliver it to
+                every site, and if the granted lifetime is under a day it will lapse between runs.
+                Raise the cap or lower both TOKEN_DURATION and RENEW_BEFORE together.
+
+          # The watchdog for this group. Without it, the three alerts above are indistinguishable
+          # from a healthy fleet when the exporter or its scrape path dies. Global rather than per
+          # cluster: absent() cannot be grouped.
+          - alert: AIGridUsageLogCredentialTelemetryAbsent
+            expr: absent(ai_grid_usage_logs_credential_readable{ai_grid_collection_path="usage-logs-credential"})
+            for: 1h
+            labels:
+              severity: warning
+            annotations:
+              summary: No usage-log credential telemetry is reaching Thanos
+              description: >-
+                Nothing is reporting credential expiry from any site, so an expired write
+                credential is once again undetectable. Check that policy
+                ai-grid-usage-logs-credential is compliant on every site, that the
+                usage-logs-credential-exporter Deployment in redhat-ods-monitoring is available,
+                and that no default-deny NetworkPolicy has landed in that namespace.
